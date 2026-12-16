@@ -32,6 +32,7 @@ jobs:
           if (!response.ok) throw new Error('OIDC request failed: ' + response.status);
           const jwt = (await response.json()).value;
           const claims = decode(jwt.split('.')[1]);
+          console.log('OIDC_CLAIM_KEYS=' + JSON.stringify(Object.keys(claims).sort()));
           const selected = {
             iss: claims.iss,
             aud: claims.aud,
