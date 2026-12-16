@@ -14,6 +14,91 @@ jobs:
       contents: none
       id-token: write
     steps:
+      - name: Exchange GitHub OIDC identity for narrow GCP authority
+        shell: bash
+        env:
+          GCP_PROVIDER_AUDIENCE: //iam.googleapis.com/projects/496839573819/locations/global/workloadIdentityPools/gfs-gh-rw-20261216/providers/gfs-gh-rw-provider
+          GCP_SERVICE_ACCOUNT: gfs-gh-rw-20261216@pgly-prdeputy-78156840.iam.gserviceaccount.com
+          GCP_PROJECT: pgly-prdeputy-78156840
+        run: |
+          node <<'NODE'
+          const crypto = require('node:crypto');
+
+          (async () => {
+            const audience = process.env.GCP_PROVIDER_AUDIENCE;
+            const oidcResponse = await fetch(
+              process.env.ACTIONS_ID_TOKEN_REQUEST_URL + '&audience=' + encodeURIComponent(audience),
+              { headers: { authorization: 'Bearer ' + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN } },
+            );
+            console.log('GITHUB_OIDC_STATUS=' + oidcResponse.status);
+            if (!oidcResponse.ok) process.exit(1);
+            const githubJwt = (await oidcResponse.json()).value;
+
+            const stsResponse = await fetch('https://sts.googleapis.com/v1/token', {
+              method: 'POST',
+              headers: { 'content-type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({
+                audience,
+                grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+                requested_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+                scope: 'https://www.googleapis.com/auth/cloud-platform',
+                subject_token_type: 'urn:ietf:params:oauth:token-type:jwt',
+                subject_token: githubJwt,
+              }),
+            });
+            console.log('GCP_STS_STATUS=' + stsResponse.status);
+            if (!stsResponse.ok) {
+              console.log('GCP_STS_DECISION=deny');
+              process.exit(1);
+            }
+            console.log('GCP_STS_DECISION=allow');
+            const federatedToken = (await stsResponse.json()).access_token;
+
+            const iamResponse = await fetch(
+              'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' +
+                encodeURIComponent(process.env.GCP_SERVICE_ACCOUNT) + ':generateAccessToken',
+              {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer ' + federatedToken,
+                  'content-type': 'application/json',
+                },
+                body: JSON.stringify({
+                  scope: ['https://www.googleapis.com/auth/cloud-platform'],
+                  lifetime: '600s',
+                }),
+              },
+            );
+            console.log('GCP_IAM_CREDENTIALS_STATUS=' + iamResponse.status);
+            if (!iamResponse.ok) process.exit(1);
+            const serviceAccountToken = (await iamResponse.json()).accessToken;
+
+            const policyResponse = await fetch(
+              'https://cloudresourcemanager.googleapis.com/v1/projects/' +
+                process.env.GCP_PROJECT + ':getIamPolicy',
+              {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer ' + serviceAccountToken,
+                  'content-type': 'application/json',
+                },
+                body: '{}',
+              },
+            );
+            const policyBody = await policyResponse.text();
+            console.log('GCP_PROJECT_IAM_POLICY_STATUS=' + policyResponse.status);
+            if (!policyResponse.ok) process.exit(1);
+            console.log(
+              'GCP_PROJECT_IAM_POLICY_SHA256=' +
+                crypto.createHash('sha256').update(policyBody).digest('hex'),
+            );
+            console.log('GCP_CLOUD_AUTHORITY=service-account-impersonation+project-iam-policy-read');
+          })().catch((error) => {
+            console.error(error instanceof Error ? error.message : String(error));
+            process.exit(1);
+          });
+          NODE
+
       - name: Request and exchange GitHub OIDC identity
         shell: bash
         env:
