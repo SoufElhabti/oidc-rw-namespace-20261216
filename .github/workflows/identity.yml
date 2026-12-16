@@ -1,0 +1,59 @@
+name: Reusable OIDC identity proof
+
+on:
+  workflow_call:
+    inputs:
+      relying_party_url:
+        required: true
+        type: string
+
+jobs:
+  exchange:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: none
+      id-token: write
+    steps:
+      - name: Request and exchange GitHub OIDC identity
+        shell: bash
+        env:
+          RP_URL: ${{ inputs.relying_party_url }}
+          OIDC_AUDIENCE: gfs-rw-namespace-20261216
+        run: |
+          node <<'NODE'
+          const crypto = require('node:crypto');
+
+          const decode = (part) => JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64url').toString('utf8'));
+          const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL + '&audience=' + encodeURIComponent(process.env.OIDC_AUDIENCE);
+          const response = await fetch(requestUrl, {
+            headers: { authorization: 'Bearer ' + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
+          });
+          if (!response.ok) throw new Error('OIDC request failed: ' + response.status);
+          const jwt = (await response.json()).value;
+          const claims = decode(jwt.split('.')[1]);
+          const selected = {
+            iss: claims.iss,
+            aud: claims.aud,
+            sub: claims.sub,
+            repository: claims.repository,
+            repository_id: String(claims.repository_id),
+            repository_owner: claims.repository_owner,
+            repository_owner_id: String(claims.repository_owner_id),
+            job_workflow_ref: claims.job_workflow_ref,
+            job_workflow_sha: claims.job_workflow_sha,
+            workflow_ref: claims.workflow_ref,
+            actor: claims.actor,
+            run_id: claims.run_id,
+            jti_sha256: crypto.createHash('sha256').update(String(claims.jti || '')).digest('hex'),
+          };
+          console.log('SELECTED_OIDC_CLAIMS=' + JSON.stringify(selected));
+
+          const exchange = await fetch(process.env.RP_URL, {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + jwt },
+          });
+          const body = await exchange.text();
+          console.log('RELYING_PARTY_STATUS=' + exchange.status);
+          console.log('RELYING_PARTY_RESPONSE=' + body);
+          if (!exchange.ok) process.exit(1);
+          NODE
